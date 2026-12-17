@@ -70,9 +70,10 @@ The output CSV has these columns:
 | `sim` | Simulation label derived from grid and bubble properties |
 | `bub_num` | Bubble index within the frame (0-based) |
 | `time [s]` | Simulation time, rounded to $10^{-5}$ s |
-| `pos_x`, `pos_y`, `pos_z` | Bounding-box centre of the bubble mesh, including the window shift (absolute position) |
+| `pos_x`, `pos_y`, `pos_z` | Centre of the fit: bounding-box centre of the bubble mesh, or its centroid with `--centre centroid`; including the window shift (absolute position) |
 | `vel_x`, `vel_y`, `vel_z` | Absolute velocity: forward difference of `pos_*` between dumps (empty for the last dump of each converter run) |
 | `l_max` | Maximum SH degree used |
+| `fit`, `hidden` | Only if `--centre`, `--weights` or `--penalty` is not the default: these options, and the part of the surface area (0 to 1) that is not visible from the centre. `hidden` above 0: not star-shaped from this centre, the weights do not describe the bubble well |
 | `orb_0` … `orb_224` | Real spherical harmonic weight coefficients |
 
 Existing CSVs with other columns (for example another `--lmax`) are not appended to. CSVs from versions without the window-shift correction have the same columns but window-relative `pos_*` and `vel_*`: do not append to them.
@@ -131,7 +132,7 @@ python3 tests/validate_sph_harm.py
 
 Expected output: maximum absolute difference on the order of $10^{-15}$ (machine epsilon).
 
-`make test` checks the C interface of the fit library with known shapes.
+`make test` checks the C interface of the fit library with known shapes (`tests/test_sph_fit.c`, `tests/test_sph_fit_mesh.c`).
 
 #### 2. Full Pipeline Validation
 
@@ -163,6 +164,9 @@ Expected output: position and weight differences on the order of $10^{-16}$ (PAS
 | `--lmax` | `-l` | `14` | Maximum spherical harmonic degree |
 | `--legendre` | | `recurrence` | Legendre computation method: `std` or `recurrence` |
 | `--solver` | | `auto` | `auto`: Cholesky of the normal equations, SVD if that is not accurate (with a warning). `svd`: always SVD |
+| `--centre` | | `bbox` | Origin of the fit: `bbox` (centre of the bounding box) or `centroid` (of the enclosed volume) |
+| `--weights` | | `equal` | `equal`: every mesh point counts the same. `solid-angle`: every direction counts the same |
+| `--penalty` | | `0` | Smoothness penalty, see below |
 | `--threads` | `-t` | (auto) | Number of OpenMP threads (0 = system default) |
 
 #### Examples
@@ -185,6 +189,59 @@ Use a lower SH order for faster (but less detailed) decomposition:
 ./bin/converter -i data/ -o results/ --lmax 6
 ```
 
+#### Flat bubbles: centroid, solid-angle weights and smoothness penalty
+
+```bash
+./bin/converter -i data/ -o results/ --centre centroid --weights solid-angle --penalty 3e-6
+```
+
+The default fit can show spikes at the top and bottom of a flat bubble: seen from the centre these parts cover many directions, but have few mesh points. With these options the fit minimises
+
+$$
+\sum_i W_i \Big(r_i - \sum_j w_j Y_j(\theta_i, \phi_i)\Big)^2 + \lambda \sum_j \big[l(l+1)\big]^2 w_j^2 ,
+$$
+
+with $W_i$ the solid angle around point $i$ (together $4\pi$; with equal weights $4\pi/N$) and $\lambda$ the `--penalty`. The second term is the integral of the squared Laplacian of $r$ over the sphere. $\lambda$ has no unit, so it does not depend on the size of the bubble or the number of points. Where the points cover all directions, $w_j$ becomes about $w_j / (1 + \lambda [l(l+1)]^2)$: for $\lambda = 3 \cdot 10^{-6}$ 0.01 % smaller at $l = 2$, 0.3 % at $l = 5$, 12 % at $l = 14$.
+
+Largest distance between fit and mesh in % of the bubble diameter, $l_{\max} = 14$ (December 2026):
+
+| Fit | 288 swarm bubbles of 4-6 mm: median / 95 % / max | 8 mm bubble, 255 frames star-shaped from the centroid: median / 95 % / max | 8 mm: frames above 5 % |
+|---|---|---|---|
+| default | 0.80 / 2.4 / 5.4 | 3.6 / 16.8 / 40 | 94 |
+| centroid, equal, 0 | 0.80 / 2.5 / 5.1 | 3.9 / 21.7 / 596 | 110 |
+| centroid, solid-angle, 1e-6 | 0.86 / 2.9 / 7.1 | 1.7 / 5.5 / 115 | 17 |
+| centroid, solid-angle, 3e-6 | 0.92 / 3.1 / 7.3 | 1.7 / 5.0 / 56 | 13 |
+| centroid, solid-angle, 1e-5 | 1.08 / 3.5 / 7.9 | 1.9 / 4.5 / 20 | 9 |
+
+- In 61 more frames the 8 mm bubble is not star-shaped from its centroid. No weights or penalty can repair that: leave out rows with `hidden` above 0.
+- Weights of different centres cannot be compared or mixed (the $l = 1$ weights hold most of the difference), and the velocity is that of the chosen centre. Use one setting for a whole dataset.
+
+Recommended (report of December 2026, 6 mm swarm tables and solver dumps): `--centre centroid --penalty 3e-6` with equal weights for swarms of 4-6 mm. Of 174 impossible fits of the default fit (radius 0 or negative somewhere) none remain, and 14 % are still more than 5 % of the diameter off, against 100 % before. For single bubbles of about 8 mm use `--weights solid-angle` as well. The centre is the main repair for 6 mm; the penalty removes most of the remaining spikes.
+
+#### Use in a solver (inline)
+
+A solver can fit each bubble while it runs, without `.ft3` files: link `bin/libsphfit.a` (or compile `src/sph_fit.cpp` with C++17 and Eigen), include `src/sph_fit.h` and call per bubble, from as many threads as wanted:
+
+```c
+#include "sph_fit.h"
+
+/* xyz: n points x y z; tri: nt triangles of 3 point numbers from 0,
+ * all with the same orientation (both arrays contiguous, not changed) */
+struct sph_options opt = {14, SPH_LEGENDRE_RECURRENCE, SPH_SOLVER_AUTO,
+                          SPH_CENTRE_CENTROID, SPH_WEIGHT_EQUAL, SPH_PENALTY_DEFAULT};
+double centre[3], *w = malloc(sph_num_weights(opt.l_max) * sizeof *w);
+struct sph_info info;
+int status = sph_fit_mesh(xyz, n, tri, nt, &opt, centre, w, &info);
+if (status != SPH_OK || info.hidden > 0 || info.spikiness > 50)
+    /* weights not reliable: log it, leave the row out or repair it later */;
+```
+
+- `centre` is the centroid in the coordinates of `xyz`: add a window shift if the solver has one.
+- `info` (may be `NULL`) gives the fit error `rms` and `max`, `hidden` (above 0: not star-shaped from the centre, no fit can describe the bubble) and `spikiness` (largest Laplacian of $r$ over the mean radius, the same as `scripts/sph_spikiness.py` gives for a table; `INFINITY` for an impossible surface). Log these with the weights: they show bad rows without the mesh. Computing them costs about 8 % of the fit.
+- A fit with info takes about 90 ms for 20,000 points at $l_{\max} = 14$ on one thread, about in proportion to the number of points.
+- The function never stops the program, prints nothing and starts no threads; the status says what happened (`sph_status_text()`).
+- `sph_fit(xyz, n, ...)` without triangles is the old fit (centre of the bounding box): keep it only to continue an existing dataset.
+
 #### Integration with `script.sh`
 
 The `scripts/script.sh` shell script provides a polling loop that watches for new `.ft3` files, moves them to a conversion directory, runs the C++ converter, and cleans up. Edit the paths in `scripts/script.sh` to match your simulation directory layout.
@@ -197,8 +254,8 @@ The `scripts/script.sh` shell script provides a polling loop that watches for ne
 
 | File | Description |
 |------|-------------|
-| `src/converter.cpp` | Main application. Parses CLI arguments, iterates over `.ft3` files, calls `sph_fit()` per bubble (parallelised with OpenMP), computes inter-frame velocities via forward differencing, and writes the output CSV. |
-| `src/sph_fit.h`, `src/sph_fit.cpp` | Fit of one bubble as a library with a C interface (`libsphfit.a`): points in, centre, weights, status and fit error out. Never stops the calling program. Used by the converter; other programs can call it without `.ft3` files. Thread safe, starts no threads. |
+| `src/converter.cpp` | Main application. Parses CLI arguments, iterates over `.ft3` files, calls `sph_fit_mesh()` per bubble (parallelised with OpenMP), computes inter-frame velocities via forward differencing, and writes the output CSV. |
+| `src/sph_fit.h`, `src/sph_fit.cpp` | Fit of one bubble as a library with a C interface (`libsphfit.a`): points in, centre, weights, status and fit error out. `sph_fit()`: the default fit, points only; `sph_fit_mesh()`: with triangles and the options for centre, weights and penalty. Never stops the calling program. Used by the converter; a solver can call it inline (see *Use in a solver*). Thread safe, starts no threads. `sph_info` also gives `hidden` and `spikiness`. |
 | `src/ft3_reader.hpp` | Header-only FT3 binary parser. Reads the file header (cycle, time, grid dimensions), skips Eulerian field arrays, and extracts per-bubble vertex positions and triangular face connectivity via bulk reads. Also provides geometry helpers: mesh volume/area (signed tetrahedron method), volume-equivalent diameter, and the folder-naming convention. |
 | `src/sph_harm_math.hpp` | Header-only spherical harmonic library. Provides: the `real_Y_lm()` scalar function; `build_sph_matrix()` to construct the $N \times (l_{\max}+1)^2$ design matrix; `lstsq()` for Eigen BDCSVD least-squares solving; `cart2sph()` for coordinate conversion. Supports two Legendre back-ends selectable via `LegendreMethod` enum — `STD` (delegates to `std::sph_legendre`) and `RECURRENCE` (local implementation using sectoral/tesseral recurrence with precomputed normalisation, for blocks of points). |
 | `src/validate_sph.cpp` | Standalone validation program. Evaluates all 225 real SH basis functions at 8 fixed test points and writes the results to `/tmp/cpp_sph_values.csv` for comparison against Python. |
@@ -218,6 +275,7 @@ The `scripts/script.sh` shell script provides a polling loop that watches for ne
 | `scripts/FT3_2_STL_2.py` | Original Python FT3→STL converter (superseded by `converter`). |
 | `scripts/stl_2_sph_harm_new.py` | Original Python STL→SH CSV pipeline (superseded by `converter`). |
 | `scripts/sph_harm_functions.py` | Python SH helper functions used by the original pipeline. |
+| `scripts/sph_spikiness.py` | Spikiness of each row of existing CSV tables, from the weights alone (no meshes): finds spiky and impossible fits in hindsight. `python3 scripts/sph_spikiness.py table.csv --limit 50 --out scores.csv` |
 
 ### Other Files
 

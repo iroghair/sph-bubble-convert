@@ -8,6 +8,7 @@
 //
 //  Usage:
 //    ./converter --input <dir> --output <dir> [--lmax 14] [--legendre std|recurrence] [--solver auto|svd] [--threads N]
+//                [--centre bbox|centroid] [--weights equal|solid-angle] [--penalty X]
 //
 //  Input  directory: flat folder containing *.ft3 files (same as convert_dir)
 //  Output directory: CSVs written here as <folder_name>.csv
@@ -15,6 +16,8 @@
 //  Output CSV columns:
 //    ,id,stl,sim,bub_num,time [s],pos_x,pos_y,pos_z,
 //    vel_x,vel_y,vel_z,l_max,orb_0,...,orb_{(lmax+1)^2-1}
+//  With --centre, --weights or --penalty not the default: also fit and hidden
+//  after l_max (the options, and the surface part the fit cannot describe)
 // ============================================================================
 
 #include <algorithm>
@@ -53,6 +56,20 @@ struct Config {
     int             legendre = SPH_LEGENDRE_RECURRENCE;
     int             solver = SPH_SOLVER_AUTO;
     int             threads = 0;  // 0 = let OpenMP decide
+    int             centre = SPH_CENTRE_BBOX;
+    int             weighting = SPH_WEIGHT_EQUAL;
+    double          penalty = 0.0;
+
+    // For the CSV column fit; empty for the default fit
+    std::string fit_label() const
+    {
+        if (centre == SPH_CENTRE_BBOX && weighting == SPH_WEIGHT_EQUAL && penalty == 0.0)
+            return "";
+        std::ostringstream s;
+        s << (centre == SPH_CENTRE_CENTROID ? "centroid" : "bbox") << ' '
+          << (weighting == SPH_WEIGHT_SOLID_ANGLE ? "solid-angle" : "equal") << ' ' << penalty;
+        return s.str();
+    }
 };
 
 static Config parse_args(int argc, char** argv)
@@ -86,12 +103,31 @@ static Config parse_args(int argc, char** argv)
             }
             cfg.solver = val == "svd" ? SPH_SOLVER_SVD : SPH_SOLVER_AUTO;
         }
+        else if (arg == "--centre" && i + 1 < argc) {
+            std::string val = argv[++i];
+            if (val != "bbox" && val != "centroid") {
+                std::cerr << "Unknown centre: " << val << " (use 'bbox' or 'centroid')\n";
+                std::exit(1);
+            }
+            cfg.centre = val == "centroid" ? SPH_CENTRE_CENTROID : SPH_CENTRE_BBOX;
+        }
+        else if (arg == "--weights" && i + 1 < argc) {
+            std::string val = argv[++i];
+            if (val != "equal" && val != "solid-angle") {
+                std::cerr << "Unknown weights: " << val << " (use 'equal' or 'solid-angle')\n";
+                std::exit(1);
+            }
+            cfg.weighting = val == "equal" ? SPH_WEIGHT_EQUAL : SPH_WEIGHT_SOLID_ANGLE;
+        }
+        else if (arg == "--penalty" && i + 1 < argc)
+            cfg.penalty = std::stod(argv[++i]);
         else if ((arg == "--threads" || arg == "-t") && i + 1 < argc)
             cfg.threads = std::stoi(argv[++i]);
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
             std::cerr << "Usage: converter --input <dir> --output <dir> "
-                         "[--lmax 14] [--legendre std|recurrence] [--solver auto|svd] [--threads N]\n";
+                         "[--lmax 14] [--legendre std|recurrence] [--solver auto|svd] [--threads N] "
+                         "[--centre bbox|centroid] [--weights equal|solid-angle] [--penalty X]\n";
             std::exit(1);
         }
     }
@@ -99,9 +135,14 @@ static Config parse_args(int argc, char** argv)
         std::cerr << "--lmax must be 0 to " << SPH_MAX_LMAX << "\n";
         std::exit(1);
     }
+    if (!(cfg.penalty >= 0.0 && std::isfinite(cfg.penalty))) {
+        std::cerr << "--penalty must be 0 or more\n";
+        std::exit(1);
+    }
     if (cfg.input_dir.empty() || cfg.output_dir.empty()) {
         std::cerr << "Usage: converter --input <dir> --output <dir> "
-                     "[--lmax 14] [--legendre std|recurrence] [--solver auto|svd] [--threads N]\n";
+                     "[--lmax 14] [--legendre std|recurrence] [--solver auto|svd] [--threads N] "
+                         "[--centre bbox|centroid] [--weights equal|solid-angle] [--penalty X]\n";
         std::exit(1);
     }
     return cfg;
@@ -116,12 +157,13 @@ struct BubbleResult {
     std::string sim;       // folder name / sim label
     int    bub_num;        // bubble index within frame
     double time_s;         // time in seconds (round(raw*1e5)*1e-5)
-    double pos_x, pos_y, pos_z;   // bounding-box center + window shift
+    double pos_x, pos_y, pos_z;   // centre of the fit (--centre) + window shift
     // Forward-difference velocity; NaN (empty in CSV) if there is no next dump
     double vel_x = std::numeric_limits<double>::quiet_NaN();
     double vel_y = std::numeric_limits<double>::quiet_NaN();
     double vel_z = std::numeric_limits<double>::quiet_NaN();
     int    l_max;
+    double hidden;         // sph_info.hidden
     std::vector<double> weights;   // (l_max+1)^2 elements
 };
 
@@ -138,10 +180,13 @@ static void set_position(BubbleResult& res, const double* ctr,
 }
 
 static std::vector<BubbleResult> process_frame(
-    const Ft3Frame& fr, int l_max,
-    const std::string& folder_name,
-    int legendre, int solver, int& not_fitted)
+    const Ft3Frame& fr, const Config& cfg,
+    const std::string& folder_name, int& not_fitted)
 {
+    const int l_max = cfg.l_max;
+    const sph_options options = {l_max, cfg.legendre, cfg.solver, cfg.centre,
+                                 cfg.weighting, cfg.penalty};
+    const bool extra = !cfg.fit_label().empty();
     const int num_orbs = (l_max + 1) * (l_max + 1);
     const int time_rounded = static_cast<int>(std::round(fr.time * 1e5));
     const double time_s = time_rounded * 1e-5;
@@ -156,13 +201,15 @@ static std::vector<BubbleResult> process_frame(
         double ctr[3];
         sph_info info;
         std::vector<double> weights(num_orbs);
-        const int status = sph_fit(
+        const int status = sph_fit_mesh(
             reinterpret_cast<const double*>(bub.positions.data()),
-            static_cast<int>(bub.positions.size()), l_max, legendre, solver,
+            static_cast<int>(bub.positions.size()),
+            reinterpret_cast<const int*>(bub.face_pts.data()),
+            static_cast<int>(bub.face_pts.size()), &options,
             ctr, weights.data(), &info);
 
         // No good fit: the row is still written (see sph_fit.h for the weights)
-        if (status != SPH_OK || (solver == SPH_SOLVER_AUTO && info.solver == 1)) {
+        if (status != SPH_OK || (cfg.solver == SPH_SOLVER_AUTO && info.solver == 1)) {
             #pragma omp critical
             {
                 std::cerr << "[WARN] bubble " << bi << " at t=" << fr.time << ": ";
@@ -177,6 +224,13 @@ static std::vector<BubbleResult> process_frame(
             }
         }
 
+        if (extra && info.hidden > 0.0) {
+            #pragma omp critical
+            std::cerr << "[WARN] bubble " << bi << " at t=" << fr.time
+                      << ": not star-shaped from the centre of the fit ("
+                      << 100.0 * info.hidden << " % of the surface)\n";
+        }
+
         BubbleResult& res = results[bi];
         res.id = folder_name + "_" + std::to_string(bi);
         res.stl = "data/bubbles_stl/" + folder_name + "/F" +
@@ -187,6 +241,7 @@ static std::vector<BubbleResult> process_frame(
         res.time_s = time_s;
         set_position(res, ctr, fr);
         res.l_max = l_max;
+        res.hidden = info.hidden;
         res.weights = std::move(weights);
     }
     return results;
@@ -240,13 +295,14 @@ static std::string vel_field(double v)
 static void write_csv(
     const std::string& path,
     const std::vector<BubbleResult>& records,
-    int l_max)
+    int l_max, const std::string& fit_label)
 {
     const int num_orbs = (l_max + 1) * (l_max + 1);
     const bool file_exists = fs::exists(path);
 
     std::string header = ",id,stl,sim,bub_num,time [s],pos_x,pos_y,pos_z,"
                          "vel_x,vel_y,vel_z,l_max";
+    if (!fit_label.empty()) header += ",fit,hidden";
     for (int j = 0; j < num_orbs; ++j) header += ",orb_" + std::to_string(j);
 
     // If appending, check the columns and count existing data rows to continue the index
@@ -264,6 +320,11 @@ static void write_csv(
                 header_skipped = true;
                 continue;
             }
+            if (!line.empty() && !fit_label.empty() &&
+                line.find("," + fit_label + ",") == std::string::npos)
+                throw std::runtime_error(
+                    path + " has rows of another --centre, --weights or "
+                    "--penalty; move it away before converting");
             if (!line.empty()) ++start_index;
         }
     }
@@ -290,6 +351,7 @@ static void write_csv(
           << vel_field(r.vel_x) << ',' << vel_field(r.vel_y) << ','
           << vel_field(r.vel_z) << ','
           << r.l_max;
+        if (!fit_label.empty()) f << ',' << fit_label << ',' << r.hidden;
         for (int j = 0; j < num_orbs; ++j) f << ',' << r.weights[j];
         f << '\n';
     }
@@ -358,9 +420,7 @@ static int run(int argc, char** argv)
 
         Ft3Frame fr = load_ft3(fp.string());
 
-        auto frame_results = process_frame(fr, cfg.l_max, folder_name,
-                                             cfg.legendre, cfg.solver,
-                                             not_fitted);
+        auto frame_results = process_frame(fr, cfg, folder_name, not_fitted);
         all_records.insert(all_records.end(),
                            std::make_move_iterator(frame_results.begin()),
                            std::make_move_iterator(frame_results.end()));
@@ -375,7 +435,7 @@ static int run(int argc, char** argv)
     fill_velocities(all_records);
 
     // Write CSV
-    write_csv(csv_path, all_records, cfg.l_max);
+    write_csv(csv_path, all_records, cfg.l_max, cfg.fit_label());
 
     const auto t_end = std::chrono::steady_clock::now();
     const double total_s = std::chrono::duration<double>(t_end - t_start).count();

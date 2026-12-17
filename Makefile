@@ -22,14 +22,18 @@ $(BINDIR)/converter: $(SRCDIR)/converter.cpp $(SRCDIR)/sph_fit.h $(SRCDIR)/ft3_r
 $(BINDIR)/test_sph_fit: tests/test_sph_fit.c $(SRCDIR)/sph_fit.h $(BINDIR)/libsphfit.a | $(BINDIR)
 	$(CC) -std=c99 -O2 -Wall -Wextra -I$(SRCDIR) -o $@ tests/test_sph_fit.c $(BINDIR)/libsphfit.a -lstdc++ -lm -pthread
 
+$(BINDIR)/test_sph_fit_mesh: tests/test_sph_fit_mesh.c $(SRCDIR)/sph_fit.h $(BINDIR)/libsphfit.a | $(BINDIR)
+	$(CC) -std=c99 -O2 -Wall -Wextra -I$(SRCDIR) -o $@ tests/test_sph_fit_mesh.c $(BINDIR)/libsphfit.a -lstdc++ -lm
+
 # Validation binary (compare SH values against Python reference)
 $(BINDIR)/validate_sph: $(SRCDIR)/validate_sph.cpp $(SRCDIR)/sph_harm_math.hpp | $(BINDIR)
 	$(CXX) $(CXXFLAGS) -o $@ $(SRCDIR)/validate_sph.cpp
 
 all: $(BINDIR)/converter $(BINDIR)/libsphfit.a $(BINDIR)/validate_sph
 
-test: $(BINDIR)/test_sph_fit
+test: $(BINDIR)/test_sph_fit $(BINDIR)/test_sph_fit_mesh
 	$(BINDIR)/test_sph_fit
+	$(BINDIR)/test_sph_fit_mesh
 
 clean:
 	rm -rf $(BINDIR)
