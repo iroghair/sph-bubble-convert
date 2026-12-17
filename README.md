@@ -4,10 +4,37 @@ A high-performance C++ pipeline that reads Front-Tracking (FT3) binary simulatio
 
 ## Table of Contents
 
-1. [Design and Purpose](#design-and-purpose)
-2. [Compilation, Validation and Running](#compilation-validation-and-running)
-3. [File Descriptions](#file-descriptions)
-4. [Future Work](#future-work)
+1. [Changes](#changes)
+2. [Design and Purpose](#design-and-purpose)
+3. [Compilation, Validation and Running](#compilation-validation-and-running)
+4. [File Descriptions](#file-descriptions)
+5. [Future Work](#future-work)
+
+---
+
+## Changes
+
+### December 2026: centroid, smoothness penalty and spikiness
+
+**Why.** The default fit takes the centre of the bounding box as origin. For deformed 6 mm bubbles in swarms that point can lie close to the surface, or the surface can fold back as seen from it. The fit then gives spikes, or an impossible surface with a radius of 0 or below in some directions. In the 6 mm swarm tables 0.5 % of the rows are impossible and 1.3 % are spiky (spikiness above 50). Because swarm data are cut into windows of many frames, 71 % of the 60 ms windows contain at least one impossible fit. Some of these rows have wrong low orders too, up to $l = 5$. The 3–5 mm tables are almost clean (32 impossible rows of 1.6 million).
+
+**What is new.**
+
+- Fit options, in the converter (`--centre`, `--weights`, `--penalty`) and in the library (`sph_fit_mesh()`): the centroid of the enclosed volume as origin, solid-angle weights, and a penalty on the squared Laplacian of $r$. See [Fit options](#fit-options-centroid-solid-angle-weights-and-smoothness-penalty).
+- Two checks per fit in `sph_info`: `hidden` (part of the surface not visible from the centre; also a CSV column when an option is set) and `spikiness` (largest Laplacian of $r$ over the mean radius; `INFINITY` for an impossible surface).
+- `scripts/sph_spikiness.py`: the same spikiness for every row of existing CSV tables, from the weights alone.
+- Use of the library inside a solver: see [Use in a solver](#use-in-a-solver-inline).
+
+**Recommended.** `--centre centroid --penalty 3e-6` (equal weights) for swarms of 4–6 mm; add `--weights solid-angle` for single bubbles of about 8 mm. In a test against 174 meshes of which the default fit was impossible, no impossible fit remained, and 14 % were still more than 5 % of the diameter off (100 % with the default).
+
+**Not changed.** Without these options the converter and `sph_fit()` give the same weights as before, bit by bit, and the CSV has the same columns.
+
+**Consequences for existing data.**
+
+- Weights fitted around another centre are different numbers (mostly $l = 1$, but also the low orders): do not mix old and new tables in one dataset, and retrain a model on the new ones. Use one setting for a whole dataset.
+- `pos_*` and `vel_*` are those of the chosen centre.
+- Old tables can be screened with `scripts/sph_spikiness.py`: rows above 50 or `inf` are suspect. Leaving out every window with such a row would remove most of the 6 mm data; replacing the rows by interpolation in time between good neighbours works for gaps up to about 10 ms.
+- Bubbles that are not star-shaped from their centroid (`hidden` above 0) cannot be described by $r(\theta, \phi)$ with any option.
 
 ---
 
@@ -189,7 +216,7 @@ Use a lower SH order for faster (but less detailed) decomposition:
 ./bin/converter -i data/ -o results/ --lmax 6
 ```
 
-#### Flat bubbles: centroid, solid-angle weights and smoothness penalty
+#### Fit options: centroid, solid-angle weights and smoothness penalty
 
 ```bash
 ./bin/converter -i data/ -o results/ --centre centroid --weights solid-angle --penalty 3e-6
@@ -288,6 +315,7 @@ The `scripts/script.sh` shell script provides a polling loop that watches for ne
 
 ## Future Work
 
+* [ ] Bubbles that are not star-shaped from their centroid (`hidden` above 0), as some 8 mm frames: no fit of $r(\theta, \phi)$ can describe them
 * [ ] Point Cloud Input Support
 * [ ] Configuration File
 * [ ] GUI for Visualising Input and Output Shapes
